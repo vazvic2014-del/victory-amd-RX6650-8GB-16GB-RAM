@@ -1,0 +1,18 @@
+name: build-victory
+# Manual build of victory.exe on a GitHub Windows runner (nothing to install on your PC).
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustc --version
+      - name: Build victory.exe
+        run: cargo build --release --locked -p victory
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-exe
+          path: target/release/victory.exe
