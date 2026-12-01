@@ -1425,6 +1425,16 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+/// `VICTORY_OOM_RECOVER=1` (off by default): a host command list whose Close()
+/// failed with E_OUTOFMEMORY is recovered into an empty closed list even when the
+/// retried Close() answers E_FAIL, instead of failing the whole run.
+fn oom_recover_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_OOM_RECOVER").is_ok_and(|v| v.trim() == "1")
+    });
+    *ON
+}
+
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
@@ -7795,7 +7805,13 @@ impl HostList {
                 // SAFETY: retry closing after reclaiming commit / shared GPU memory.
                 if let Err(e2) = unsafe { self.list.Close() } {
                     self.oom_retired.store(true, Ordering::Relaxed);
-                    if e2.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    // After the first Close() failed with E_OUTOFMEMORY the list is no longer
+                    // recording, and D3D12 answers a second Close() with E_FAIL, not with
+                    // E_OUTOFMEMORY again. With VICTORY_OOM_RECOVER=1 that E_FAIL takes the same
+                    // recovery as an OOM (reset to an empty closed list) instead of aborting.
+                    if e2.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+                        || (oom_recover_on() && e2.code() == windows::Win32::Foundation::E_FAIL)
+                    {
                         // D3D12 latches OOM recorded mid-list until Reset; recover
                         // safely into an empty closed list instead of aborting or
                         // submitting an unclosed command list (`0x887A0020`).
@@ -8463,6 +8479,21 @@ impl HostList {
                 h.reclaim_for_oom();
             }
             *held = take_prelude();
+            if held.is_none() && oom_recover_on() {
+                // Out of memory right now: let the GPU finish the frames in flight, reclaim
+                // again and retry for up to ~2 s instead of ending the run. Only when this
+                // still fails does it fall through to the failure below.
+                for _ in 0..40 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if let Some(h) = host() {
+                        h.reclaim_for_oom();
+                    }
+                    *held = take_prelude();
+                    if held.is_some() {
+                        break;
+                    }
+                }
+            }
             if let Some(p) = held.as_ref() {
                 recorded = record_into(p);
             }
